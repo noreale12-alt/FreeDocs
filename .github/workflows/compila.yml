@@ -1,4 +1,4 @@
-name: Compila APK
+name: Compila QueenDocs
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
       - .github/workflows/compila.yml
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: compila
@@ -66,6 +66,17 @@ jobs:
             git -C "$cartella" apply --verbose "$f"
           done
 
+      - name: Prepara la firma
+        env:
+          CHIAVE: ${{ secrets.CHIAVE }}
+        run: |
+          if [ -n "$CHIAVE" ]; then
+            echo "$CHIAVE" | tr -d '[:space:]' | base64 -d > base/documents-app-android/app_manager/appmanager/queendocs.keystore
+            echo "Firma fissa pronta"
+          else
+            echo "::warning::Manca il segreto CHIAVE: uso una firma temporanea."
+          fi
+
       - name: Prepara Docker
         uses: docker/setup-buildx-action@v3
 
@@ -73,6 +84,8 @@ jobs:
         working-directory: base/build
         run: |
           export DICTIONARIES_COMMIT="$(git -C .. rev-parse HEAD:dictionaries)"
+          export VERSION_NAME="0.2.${{ github.run_number }}"
+          export VERSION_CODE="$((1000 + ${{ github.run_number }}))"
           docker buildx bake --progress=plain --allow=fs.read=.. apk
           ls -lh out/*.apk
           df -h /
@@ -80,8 +93,19 @@ jobs:
       - name: Consegna l'APK
         uses: actions/upload-artifact@v4
         with:
-          name: ufficio-apk
+          name: queendocs-apk
           path: base/build/out/*arm64-v8a*.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Pubblica in Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp base/build/out/*arm64-v8a*.apk "queendocs-${{ github.run_number }}.apk"
+          gh release create "v0.2.${{ github.run_number }}" "queendocs-${{ github.run_number }}.apk" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "QueenDocs 0.2.${{ github.run_number }}" \
+            --notes "Versione modificata di Euro-Office (AGPL v3), basata su ONLYOFFICE."
