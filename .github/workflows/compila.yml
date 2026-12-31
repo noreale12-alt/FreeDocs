@@ -1,0 +1,87 @@
+name: Compila APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - modifiche.zip
+      - .github/workflows/compila.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compila
+  cancel-in-progress: true
+
+env:
+  BASE: ced15ba48c035ce4b5901961e44ac49604989b98
+  EO_CORE_CACHE: require
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Libera spazio su disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+          df -h /
+
+      - name: Scarica le tue modifiche
+        uses: actions/checkout@v4
+        with:
+          path: mio
+
+      - name: Scarica la base Euro-Office
+        uses: actions/checkout@v4
+        with:
+          repository: Euro-Office/MobileEditors
+          ref: ${{ env.BASE }}
+          path: base
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Scarica il motore gia pronto
+        working-directory: base
+        run: |
+          build/scripts/fetch-core.sh arm64-v8a x86_64 > "$RUNNER_TEMP/motore.txt" || {
+            echo "::error::Il motore gia pronto non e disponibile per questa versione della base."
+            exit 1
+          }
+          cat "$RUNNER_TEMP/motore.txt"
+          cat "$RUNNER_TEMP/motore.txt" >> "$GITHUB_ENV"
+
+      - name: Applica le modifiche
+        run: |
+          test -f mio/modifiche.zip || {
+            echo "::error::Manca modifiche.zip nella pagina principale del repository."
+            exit 1
+          }
+          unzip -q mio/modifiche.zip -d "$RUNNER_TEMP/pacchetto"
+          for f in "$RUNNER_TEMP"/pacchetto/modifiche/*.patch; do
+            cartella="base/$(basename "$f" .patch)"
+            echo "Modifico $cartella"
+            git -C "$cartella" apply --verbose "$f"
+          done
+
+      - name: Prepara Docker
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compila
+        working-directory: base/build
+        run: |
+          export DICTIONARIES_COMMIT="$(git -C .. rev-parse HEAD:dictionaries)"
+          docker buildx bake --progress=plain --allow=fs.read=.. apk
+          ls -lh out/*.apk
+          df -h /
+
+      - name: Consegna l'APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ufficio-apk
+          path: base/build/out/*arm64-v8a*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
