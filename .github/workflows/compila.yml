@@ -86,7 +86,36 @@ jobs:
           export DICTIONARIES_COMMIT="$(git -C .. rev-parse HEAD:dictionaries)"
           export VERSION_NAME="0.2.${{ github.run_number }}"
           export VERSION_CODE="$((1000 + ${{ github.run_number }}))"
-          docker buildx bake --progress=plain --allow=fs.read=.. apk
+          set -o pipefail
+          registro="$RUNNER_TEMP/registro.txt"
+          riuscita=no
+          for prova in 1 2 3; do
+            echo "Tentativo $prova"
+            if docker buildx bake --progress=plain --allow=fs.read=.. apk 2>&1 | tee "$registro"; then
+              riuscita=si
+              break
+            fi
+            # Un errore nel codice non passa riprovando; uno scaricamento interrotto si
+            if grep -qE ' e: file:|error: |Execution failed for task .*(compile|merge|process|link)' "$registro"; then
+              break
+            fi
+            sleep 30
+          done
+          if [ "$riuscita" = no ]; then
+            errori="$(grep -E ' e: |error: |ERROR|FAILED|went wrong|Execution failed|Could not' "$registro" | cut -c1-400 | awk '!visti[$0]++' | head -n 25 || true)"
+            [ -n "$errori" ] || errori="$(tail -n 25 "$registro" | cut -c1-400)"
+            {
+              echo "### La compilazione si e fermata qui"
+              echo '```'
+              echo "$errori"
+              echo "--- ultime righe ---"
+              tail -n 40 "$registro" | cut -c1-400
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            testo="$(printf '%s' "$errori" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            echo "::error title=Perche si e fermata::$testo"
+            exit 1
+          fi
           ls -lh out/*.apk
           df -h /
 
