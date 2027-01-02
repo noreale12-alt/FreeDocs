@@ -2,6 +2,14 @@ name: Compila QueenDocs
 
 on:
   workflow_dispatch:
+    inputs:
+      tipo:
+        description: Versione da creare
+        type: choice
+        default: definitiva
+        options:
+          - definitiva
+          - di prova
   push:
     paths:
       - modifiche.zip
@@ -82,6 +90,8 @@ jobs:
 
       - name: Compila
         working-directory: base/build
+        env:
+          TIPO: ${{ inputs.tipo || 'definitiva' }}
         run: |
           export DICTIONARIES_COMMIT="$(git -C .. rev-parse HEAD:dictionaries)"
           export VERSION_NAME="0.2.${{ github.run_number }}"
@@ -89,18 +99,34 @@ jobs:
           set -o pipefail
           registro="$RUNNER_TEMP/registro.txt"
           riuscita=no
-          for prova in 1 2 3; do
-            echo "Tentativo $prova"
-            if docker buildx bake --progress=plain --allow=fs.read=.. apk 2>&1 | tee "$registro"; then
-              riuscita=si
-              break
+          crea() {
+            export GRADLE_TASK=":appmanager:assemble$1"
+            rm -rf out
+            for prova in 1 2 3; do
+              echo "$1, tentativo $prova"
+              if docker buildx bake --progress=plain --allow=fs.read=.. apk 2>&1 | tee "$registro"; then
+                riuscita=si
+                return
+              fi
+              # Un errore nel codice non passa riprovando; uno scaricamento interrotto si
+              if grep -qE ' e: file:|error: |Execution failed for task .*(ompile|erge|rocess|ink|inify|ex)' "$registro"; then
+                return
+              fi
+              sleep 30
+            done
+          }
+          if [ "$TIPO" != "di prova" ]; then
+            crea Release
+            # Se non riesce solo quella definitiva si consegna quella di prova, piu pesante ma uguale
+            if [ "$riuscita" = no ] && ! grep -q ' e: file:' "$registro"; then
+              cp "$registro" "$RUNNER_TEMP/definitiva.txt"
+              motivo="$(grep -E 'ERROR|went wrong|Execution failed|Missing class|error: ' "$registro" | cut -c1-300 | awk '!visti[$0]++' | head -n 12 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' || true)"
+              echo "::warning title=Creata la versione di prova::La versione definitiva non e riuscita.%0A$motivo"
+              crea Debug
             fi
-            # Un errore nel codice non passa riprovando; uno scaricamento interrotto si
-            if grep -qE ' e: file:|error: |Execution failed for task .*(compile|merge|process|link)' "$registro"; then
-              break
-            fi
-            sleep 30
-          done
+          else
+            crea Debug
+          fi
           if [ "$riuscita" = no ]; then
             errori="$(grep -E ' e: |error: |ERROR|FAILED|went wrong|Execution failed|Could not' "$registro" | cut -c1-400 | awk '!visti[$0]++' | head -n 25 || true)"
             [ -n "$errori" ] || errori="$(tail -n 25 "$registro" | cut -c1-400)"
@@ -118,6 +144,26 @@ jobs:
           fi
           ls -lh out/*.apk
           df -h /
+          # Quanto pesa e che cosa
+          python3 - out/*arm64-v8a*.apk > "$RUNNER_TEMP/peso.txt" <<'FINE'
+          import os, sys, zipfile
+          percorso = sys.argv[1]
+          gruppi = {}
+          for voce in zipfile.ZipFile(percorso).infolist():
+              nome = voce.filename
+              if nome.startswith("lib/"): gruppo = "Motore (documenti, fogli, presentazioni, PDF)"
+              elif nome.endswith(".dex"): gruppo = "Codice dell'app"
+              elif nome.startswith("assets/"): gruppo = "Editor, font, temi e modelli"
+              elif nome.startswith("res/") or nome == "resources.arsc": gruppo = "Immagini e testi dell'app"
+              else: gruppo = "Altro"
+              gruppi[gruppo] = gruppi.get(gruppo, 0) + voce.compress_size
+          tipo = "di prova" if "debug" in percorso else "definitiva"
+          print(f"Versione {tipo}, {os.path.getsize(percorso) / 1e6:.0f} MB:")
+          print()
+          for gruppo, byte in sorted(gruppi.items(), key=lambda g: -g[1]):
+              print(f"- {gruppo}: {byte / 1e6:.1f} MB")
+          FINE
+          cat "$RUNNER_TEMP/peso.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Consegna l'APK
         uses: actions/upload-artifact@v4
@@ -137,4 +183,6 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "QueenDocs 0.2.${{ github.run_number }}" \
-            --notes "Versione modificata di Euro-Office (AGPL v3), basata su ONLYOFFICE."
+            --notes "$(cat "$RUNNER_TEMP/peso.txt")
+
+          Versione modificata di Euro-Office (AGPL v3), basata su ONLYOFFICE."
